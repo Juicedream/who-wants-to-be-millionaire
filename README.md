@@ -18,3 +18,4 @@ An interactive **Voice-Activated & Click-Enabled** game show web application bui
    - **Hardcoded Credentials:** Username: `admin` | Password: `millionaire2026`
    - **Reusable Prize Money:** Change the top jackpot prize from `₦10,000` to `₦100`, `₦100,000`, `₦1,000,000`, or any custom value.
    - **AI Question Generator:** Generates 10 progressive difficulty questions across **Gospel & Bible**, **General Knowledge**, **Nigeria**, **Art**, **Science**, **Technology**, **Economics**, and **Mathematics** (via Google Gemini API key or the built-in Smart Procedural AI Generator).
+# who-wants-to-be-millionaire
