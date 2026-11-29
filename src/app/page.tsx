@@ -15,10 +15,19 @@ import {
   loadQuestionBank,
 } from '@/lib/questions';
 import { soundFX } from '@/lib/sound';
-import { GameConfig, GameStage, LeaderboardEntry, OptionKey, Question } from '@/lib/types';
 import {
+  GameConfig,
+  GameStage,
+  LeaderboardEntry,
+  OptionKey,
+  PendingConfirmAction,
+  Question,
+} from '@/lib/types';
+import {
+  AlertTriangle,
   Award,
   BarChart3,
+  Bot,
   CheckCircle2,
   Coins,
   HelpCircle,
@@ -29,6 +38,7 @@ import {
   Play,
   QrCode,
   RefreshCw,
+  Search,
   Settings,
   Sparkles,
   Split,
@@ -40,43 +50,9 @@ import {
   XCircle,
 } from 'lucide-react';
 
-// Word-to-digit map for voice number entry ("zero zero six" -> "006")
-const WORD_TO_DIGIT: Record<string, string> = {
-  zero: '0',
-  oh: '0',
-  o: '0',
-  one: '1',
-  won: '1',
-  two: '2',
-  to: '2',
-  too: '2',
-  three: '3',
-  tree: '3',
-  four: '4',
-  for: '4',
-  five: '5',
-  six: '6',
-  seven: '7',
-  eight: '8',
-  ate: '8',
-  nine: '9',
-};
-
-function extractSpokenDigits(transcript: string): string {
-  const words = transcript
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
-  let out = '';
-  for (const w of words) {
-    if (/^\d+$/.test(w)) {
-      out += w;
-    } else if (WORD_TO_DIGIT[w] !== undefined) {
-      out += WORD_TO_DIGIT[w];
-    }
-  }
-  return out;
+function formatContestantId(n: number, maxRange: number): string {
+  const digits = Math.max(3, String(maxRange).length);
+  return String(Math.max(1, n)).padStart(digits, '0');
 }
 
 export default function MillionaireStudioPage() {
@@ -86,10 +62,15 @@ export default function MillionaireStudioPage() {
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [showLeaderboardModal, setShowLeaderboardModal] = useState(false);
 
-  // Contestant State
+  // Contestant & Spin State (001 to 100)
   const [stage, setStage] = useState<GameStage>('ENTER_NUMBER');
   const [contestantNumber, setContestantNumber] = useState<string>('');
+  const [isSpinningNumber, setIsSpinningNumber] = useState<boolean>(false);
+  const [spinPreviewNumber, setSpinPreviewNumber] = useState<string>('000');
   const [contestantName, setContestantName] = useState<string>('');
+
+  // Confirmation Modal State for Walk Away, 50:50, Phone a Friend, Audience Vote
+  const [pendingAction, setPendingAction] = useState<PendingConfirmAction>(null);
 
   // Active Gameplay State
   const [currentLevelIdx, setCurrentLevelIdx] = useState<number>(0); // 0 to 9 (Level 1 to 10)
@@ -117,6 +98,7 @@ export default function MillionaireStudioPage() {
     C: 0,
     D: 0,
   });
+  const [systemRecommendedOpt, setSystemRecommendedOpt] = useState<OptionKey | null>(null);
   const [voteSessionId, setVoteSessionId] = useState<string>('session-1');
 
   // Audio & Voice Recognition State
@@ -124,13 +106,17 @@ export default function MillionaireStudioPage() {
   const [micEnabled, setMicEnabled] = useState<boolean>(true);
   const [micListening, setMicListening] = useState<boolean>(false);
   const [liveTranscript, setLiveTranscript] = useState<string>('');
-  const [lastVoiceAction, setLastVoiceAction] = useState<string>('Say a number starting with 0 (e.g., "0 0 6")');
+  const [lastVoiceAction, setLastVoiceAction] = useState<string>(
+    'Click "Search" (or say "Search") to randomly select a Contestant Number!'
+  );
 
   // Refs for latest state inside SpeechRecognition callback
   const stateRef = useRef({
     stage,
     contestantNumber,
+    isSpinningNumber,
     contestantName,
+    pendingAction,
     currentLevelIdx,
     lockedOption,
     finalizedOption,
@@ -148,7 +134,9 @@ export default function MillionaireStudioPage() {
     stateRef.current = {
       stage,
       contestantNumber,
+      isSpinningNumber,
       contestantName,
+      pendingAction,
       currentLevelIdx,
       lockedOption,
       finalizedOption,
@@ -179,18 +167,42 @@ export default function MillionaireStudioPage() {
   const currentQuestionPrize = ladder[currentLevelIdx] || 1000;
   const previousWonAmount = currentLevelIdx > 0 ? ladder[currentLevelIdx - 1] : 0;
 
-  // Auto-login timer when Contestant Number starts with '0' and has >= 3 digits
-  useEffect(() => {
-    if (stage !== 'ENTER_NUMBER') return;
-    if (contestantNumber.startsWith('0') && contestantNumber.length >= 3) {
-      const t = setTimeout(() => {
-        soundFX.playCorrectAnswer(1);
-        setStage('ENTER_NAME');
-        setLastVoiceAction(`Logged in ID #${contestantNumber}! Now say or type Contestant Name.`);
-      }, 1500);
-      return () => clearTimeout(t);
-    }
-  }, [contestantNumber, stage]);
+  // ==================== RANDOM NUMBER SEARCH GENERATOR (Min to Max Range from Admin) ====================
+  const triggerRandomSpin = useCallback(() => {
+    const st = stateRef.current;
+    if (st.isSpinningNumber) return;
+    const minN = Math.max(1, Number(st.config.minContestantNumber) || 1);
+    const maxN = Math.max(minN, Number(st.config.maxContestantNumber) || 125);
+    const span = maxN - minN + 1;
+
+    setIsSpinningNumber(true);
+    setContestantNumber('');
+    setLastVoiceAction(`Searching random contestant number (${minN} – ${maxN})...`);
+
+    let ticks = 0;
+    const totalTicks = 28;
+    const finalRandom = minN + Math.floor(Math.random() * span);
+    const finalFormatted = formatContestantId(finalRandom, maxN);
+
+    const spinInterval = setInterval(() => {
+      ticks += 1;
+      if (ticks < totalTicks) {
+        const tempRandom = minN + Math.floor(Math.random() * span);
+        const tempNum = formatContestantId(tempRandom, maxN);
+        setSpinPreviewNumber(tempNum);
+        soundFX.playKeyBeep(ticks);
+      } else {
+        clearInterval(spinInterval);
+        setSpinPreviewNumber(finalFormatted);
+        setContestantNumber(finalFormatted);
+        setIsSpinningNumber(false);
+        soundFX.playCorrectAnswer(2);
+        setLastVoiceAction(
+          `Selected Contestant #${finalFormatted}! Click "Search Again" or "Enter Name".`
+        );
+      }
+    }, 80);
+  }, []);
 
   // Phone a Friend Countdown Effect (1 min 10 sec = 70s)
   useEffect(() => {
@@ -224,13 +236,12 @@ export default function MillionaireStudioPage() {
             setAudienceVotes(data.votes);
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }, 1200);
 
     const countdownInterval = setInterval(() => {
       setAudienceVoteSecondsLeft((prev) => {
         if (prev <= 1) {
-          // Transition automatically to displaying the Graph for 20 seconds!
           setAudienceModalPhase('GRAPH');
           setAudienceGraphSecondsLeft(config.audienceGraphDuration || 20);
           soundFX.playLifelineActivate();
@@ -263,7 +274,7 @@ export default function MillionaireStudioPage() {
   // ==================== GAME ACTIONS ====================
 
   const startGameWithContestant = useCallback(() => {
-    const cleanNum = contestantNumber.trim() || '001';
+    const cleanNum = contestantNumber.trim() || spinPreviewNumber !== '000' ? spinPreviewNumber : '007';
     const cleanName = contestantName.trim() || `Contestant #${cleanNum}`;
     setContestantNumber(cleanNum);
     setContestantName(cleanName);
@@ -277,14 +288,15 @@ export default function MillionaireStudioPage() {
     setAudienceVoteUsed(false);
     setPhoneTimerActive(false);
     setAudienceModalPhase('CLOSED');
+    setPendingAction(null);
     setStage('PLAYING');
     soundFX.playQuestionReveal(1);
     setLastVoiceAction(`Welcome ${cleanName} (#${cleanNum})! Question 1 is live.`);
-  }, [contestantNumber, contestantName]);
+  }, [contestantNumber, spinPreviewNumber, contestantName]);
 
   const handleLockOption = useCallback((opt: OptionKey) => {
     const st = stateRef.current;
-    if (st.stage !== 'PLAYING' || st.finalizedOption !== null) return;
+    if (st.stage !== 'PLAYING' || st.finalizedOption !== null || st.pendingAction !== null) return;
     if (st.removedOptions.includes(opt)) return;
     setLockedOption(opt);
     soundFX.playLockOption();
@@ -293,7 +305,7 @@ export default function MillionaireStudioPage() {
 
   const handleFinalAnswer = useCallback((optOverride?: OptionKey) => {
     const st = stateRef.current;
-    if (st.stage !== 'PLAYING' || st.finalizedOption !== null) return;
+    if (st.stage !== 'PLAYING' || st.finalizedOption !== null || st.pendingAction !== null) return;
     const chosen = optOverride || st.lockedOption;
     if (!chosen || st.removedOptions.includes(chosen)) return;
 
@@ -314,7 +326,6 @@ export default function MillionaireStudioPage() {
 
       if (isCorrect) {
         if (st.currentLevelIdx === 9) {
-          // QUESTION 10 ANSWERED CORRECTLY -> 10,000 NAIRA GRAND WINNER!
           soundFX.playJackpotWinner();
           confetti({
             particleCount: 160,
@@ -342,7 +353,6 @@ export default function MillionaireStudioPage() {
             );
           }, 1200);
         } else {
-          // Questions 1 to 9 -> Show Congratulations & Next / Walk Away
           soundFX.playCorrectAnswer(st.currentLevelIdx + 1);
           setTimeout(() => {
             setStage('CONGRATULATIONS_STEP');
@@ -352,7 +362,6 @@ export default function MillionaireStudioPage() {
           }, 1000);
         }
       } else {
-        // WRONG ANSWER -> Game Over
         soundFX.playWrongAnswer();
         const lostAmount = st.currentLevelIdx > 0 ? currentLadder[st.currentLevelIdx - 1] : prizeForLevel;
         const entry: LeaderboardEntry = {
@@ -388,23 +397,25 @@ export default function MillionaireStudioPage() {
     setRemovedOptions([]);
     setPhoneTimerActive(false);
     setAudienceModalPhase('CLOSED');
+    setPendingAction(null);
     setStage('PLAYING');
     soundFX.playQuestionReveal(nextIdx + 1);
     setLastVoiceAction(`Question ${nextIdx + 1} is now on screen!`);
   }, []);
 
-  const handleWalkAway = useCallback(() => {
+  // ACTUAL EXECUTION OF WALK AWAY & LIFELINES (After User Confirms in Modal!)
+  const executeWalkAway = useCallback(() => {
     const st = stateRef.current;
     if (st.stage !== 'PLAYING' && st.stage !== 'CONGRATULATIONS_STEP') return;
     const currentLadder = getPrizeLadder(st.config.maxPrize);
-    // If walking away on CONGRATULATIONS_STEP, they won currentLevelIdx prize; if during PLAYING, they take previous level's prize
     const walkAmount =
       st.stage === 'CONGRATULATIONS_STEP'
         ? currentLadder[st.currentLevelIdx]
         : st.currentLevelIdx > 0
-        ? currentLadder[st.currentLevelIdx - 1]
-        : 0;
+          ? currentLadder[st.currentLevelIdx - 1]
+          : 0;
 
+    setPendingAction(null);
     soundFX.playWalkAway();
     const entry: LeaderboardEntry = {
       id: `walk-${Date.now()}`,
@@ -423,15 +434,14 @@ export default function MillionaireStudioPage() {
     );
   }, []);
 
-  // LIFELINE 1: 50:50 ("Computer, remove two options")
-  const triggerFiftyFifty = useCallback(() => {
+  const executeFiftyFifty = useCallback(() => {
     const st = stateRef.current;
     if (st.stage !== 'PLAYING' || st.fiftyFiftyUsed) return;
     const q = st.sessionQuestions[st.currentLevelIdx];
     if (!q) return;
 
+    setPendingAction(null);
     const allKeys: OptionKey[] = ['A', 'B', 'C', 'D'];
-    // Keep q.answer and q.closeOption; remove the two options that are not even close!
     const toRemove = allKeys.filter((k) => k !== q.answer && k !== q.closeOption);
     setRemovedOptions(toRemove);
     setFiftyFiftyUsed(true);
@@ -440,39 +450,57 @@ export default function MillionaireStudioPage() {
     }
     soundFX.playLifelineActivate();
     setLastVoiceAction(
-      `Computer removed two distant options (${toRemove.join(' & ')})! Two options remain.`
+      `50:50 confirmed! Computer removed two distant options (${toRemove.join(' & ')}).`
     );
   }, []);
 
-  // LIFELINE 2: Phone a Friend ("Friend is being called" / "Calling in progress")
-  const triggerPhoneAFriend = useCallback(() => {
+  const executePhoneAFriend = useCallback(() => {
     const st = stateRef.current;
     if (st.stage !== 'PLAYING' || st.phoneFriendUsed) return;
+    setPendingAction(null);
     setPhoneFriendUsed(true);
     setPhoneSecondsLeft(st.config.phoneFriendDuration || 70);
     setPhoneTimerActive(true);
     soundFX.playLifelineActivate();
-    setLastVoiceAction('Phone a Friend activated! 1 minute 10 seconds countdown started.');
+    setLastVoiceAction('Phone a Friend confirmed! 1 minute 10 seconds countdown started.');
   }, []);
 
-  // LIFELINE 3: Audience Vote ("Audience vote")
-  const triggerAudienceVote = useCallback(async () => {
+  const executeAudienceVote = useCallback(async () => {
     const st = stateRef.current;
     if (st.stage !== 'PLAYING' || st.audienceVoteUsed) return;
     const q = st.sessionQuestions[st.currentLevelIdx];
     if (!q) return;
 
+    setPendingAction(null);
     const newSession = `poll-${Date.now().toString(36)}`;
     setVoteSessionId(newSession);
     setAudienceVoteUsed(true);
-    setAudienceVotes({ A: 0, B: 0, C: 0, D: 0 });
+
+    // System AI immediately calculates & casts smart votes favoring the most suitable answer
+    const initialSystemVotes: Record<OptionKey, number> = { A: 0, B: 0, C: 0, D: 0 };
+    (['A', 'B', 'C', 'D'] as OptionKey[]).forEach((k) => {
+      if (st.removedOptions.includes(k)) {
+        initialSystemVotes[k] = 0;
+      } else if (k === q.answer) {
+        initialSystemVotes[k] = 14 + Math.floor(Math.random() * 6);
+      } else if (k === q.closeOption) {
+        initialSystemVotes[k] = 5 + Math.floor(Math.random() * 4);
+      } else {
+        initialSystemVotes[k] = 1 + Math.floor(Math.random() * 3);
+      }
+    });
+
+    setSystemRecommendedOpt(q.answer);
+    setAudienceVotes(initialSystemVotes);
     setAudienceVoteSecondsLeft(st.config.audienceVoteDuration || 25);
     setAudienceModalPhase('VOTING');
     soundFX.playLifelineActivate();
-    setLastVoiceAction('Audience Vote QR Code is live! Scan to vote before timer ends.');
+    setLastVoiceAction(
+      `Audience Vote live! System AI voted Option ${q.answer} as most suitable. Scan QR to add votes!`
+    );
 
     try {
-      await fetch('/api/vote', {
+      const res = await fetch('/api/vote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -482,12 +510,82 @@ export default function MillionaireStudioPage() {
           question: q.question,
           options: q.options,
           removedOptions: st.removedOptions,
+          bestOption: q.answer,
+          closeOption: q.closeOption,
         }),
       });
+      const data = await res.json();
+      if (data?.session?.votes) {
+        setAudienceVotes(data.session.votes);
+      }
     } catch {
-      // ignore offline error
+      // keep local system votes if offline
     }
   }, []);
+
+  // Request Confirmation Modal before executing Walk Away, 50:50, Phone a Friend, or Audience Vote
+  const requestConfirmAction = useCallback((action: PendingConfirmAction) => {
+    const st = stateRef.current;
+    if (!action) return;
+    if (action === 'FIFTY_FIFTY' && (st.fiftyFiftyUsed || st.stage !== 'PLAYING')) return;
+    if (action === 'PHONE_FRIEND' && (st.phoneFriendUsed || st.stage !== 'PLAYING')) return;
+    if (action === 'AUDIENCE_VOTE' && (st.audienceVoteUsed || st.stage !== 'PLAYING')) return;
+    if (action === 'WALK_AWAY' && st.stage !== 'PLAYING' && st.stage !== 'CONGRATULATIONS_STEP') return;
+
+    setPendingAction(action);
+    soundFX.playLockOption();
+    setLastVoiceAction(
+      `Confirm ${action.replace('_', ' ')}? Say "Confirm" / "Yes" or click the Red Cancel button.`
+    );
+  }, []);
+
+  const handleConfirmPendingAction = useCallback(() => {
+    const act = stateRef.current.pendingAction;
+    if (!act) return;
+    if (act === 'WALK_AWAY') executeWalkAway();
+    else if (act === 'FIFTY_FIFTY') executeFiftyFifty();
+    else if (act === 'PHONE_FRIEND') executePhoneAFriend();
+    else if (act === 'AUDIENCE_VOTE') executeAudienceVote();
+  }, [executeAudienceVote, executeFiftyFifty, executePhoneAFriend, executeWalkAway]);
+
+  const handleCancelPendingAction = useCallback(() => {
+    setPendingAction(null);
+    setLastVoiceAction('Action cancelled. Continue playing!');
+  }, []);
+
+  // System AI Cast Additional Smart Votes on the Graph
+  const handleAddSystemAIVote = useCallback(async () => {
+    const st = stateRef.current;
+    const q = st.sessionQuestions[st.currentLevelIdx];
+    if (!q) return;
+    setSystemRecommendedOpt(q.answer);
+
+    try {
+      const res = await fetch('/api/vote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'system_vote',
+          sessionId: voteSessionId,
+          bestOption: q.answer,
+          closeOption: q.closeOption,
+          removedOptions: st.removedOptions,
+        }),
+      });
+      const data = await res.json();
+      if (data.votes) {
+        setAudienceVotes(data.votes);
+      }
+    } catch {
+      setAudienceVotes((prev) => ({
+        ...prev,
+        [q.answer]: (prev[q.answer] || 0) + 12,
+        [q.closeOption]: (prev[q.closeOption] || 0) + 4,
+      }));
+    }
+    soundFX.playKeyBeep(3);
+    setLastVoiceAction(`System AI voted for Option ${q.answer} (${q.options[q.answer]})!`);
+  }, [voteSessionId]);
 
   // Simulate or Voice-Set Audience Leader ("The most answer that the audience votes is A")
   const handleForceAudienceLeader = useCallback(
@@ -495,6 +593,7 @@ export default function MillionaireStudioPage() {
       const st = stateRef.current;
       const q = st.sessionQuestions[st.currentLevelIdx];
       const target = leaderOpt || (q ? q.answer : 'B');
+      setSystemRecommendedOpt(target);
       try {
         const res = await fetch('/api/vote', {
           method: 'POST',
@@ -530,7 +629,10 @@ export default function MillionaireStudioPage() {
     setConfig(cfg);
     setSessionQuestions(buildGameSessionQuestions(bank, cfg.enabledCategories));
     setContestantNumber('');
+    setSpinPreviewNumber('000');
+    setIsSpinningNumber(false);
     setContestantName('');
+    setPendingAction(null);
     setCurrentLevelIdx(0);
     setLockedOption(null);
     setFinalizedOption(null);
@@ -542,7 +644,7 @@ export default function MillionaireStudioPage() {
     setPhoneTimerActive(false);
     setAudienceModalPhase('CLOSED');
     setStage('ENTER_NUMBER');
-    setLastVoiceAction('Ready for next contestant! Say a random number starting with 0.');
+    setLastVoiceAction('Ready for next contestant! Say "Generate" or "Spin" for a number (001–100).');
   }, []);
 
   // ==================== VOICE COMMAND ENGINE ====================
@@ -552,27 +654,63 @@ export default function MillionaireStudioPage() {
       if (!clean) return;
       const st = stateRef.current;
 
-      // 1. STAGE: ENTER_NUMBER (Host calls out digits like "0 0 6" or "0 1 3" or "0 1 0 0")
-      if (st.stage === 'ENTER_NUMBER') {
-        const digits = extractSpokenDigits(clean);
-        if (digits.length > 0) {
-          setContestantNumber((prev) => {
-            const combined = isFinal ? prev + digits : digits;
-            const normalized = combined.startsWith('0') ? combined : `0${combined}`;
-            soundFX.playKeyBeep(normalized.length);
-            return normalized.slice(0, 6);
-          });
+      // 0. IF CONFIRMATION MODAL IS OPEN: Listen for "Confirm"/"Yes" or "Cancel"/"No"
+      if (st.pendingAction !== null) {
+        if (
+          clean.includes('cancel') ||
+          clean.includes('no') ||
+          clean.includes('stop') ||
+          clean.includes('go back')
+        ) {
+          handleCancelPendingAction();
+          return;
         }
         if (
-          (clean.includes('login') || clean.includes('enter') || clean.includes('proceed')) &&
-          st.contestantNumber.length >= 2
+          isFinal &&
+          (clean.includes('confirm') ||
+            clean.includes('yes') ||
+            clean.includes('proceed') ||
+            clean.includes('sure'))
         ) {
-          setStage('ENTER_NAME');
+          handleConfirmPendingAction();
+          return;
         }
         return;
       }
 
-      // 2. STAGE: ENTER_NAME (Host says the contestant's name or "proceed"/"start game")
+      // 1. STAGE: ENTER_NUMBER (Say "Search", "Search again", "Generate", "Spin", then "Enter name")
+      if (st.stage === 'ENTER_NUMBER') {
+        if (
+          clean.includes('search') ||
+          clean.includes('generate') ||
+          clean.includes('spin') ||
+          clean.includes('random')
+        ) {
+          triggerRandomSpin();
+          return;
+        }
+        if (
+          clean.includes('enter name') ||
+          clean.includes('input name') ||
+          clean.includes('type name') ||
+          clean.includes('next') ||
+          clean.includes('proceed')
+        ) {
+          if (st.contestantNumber) {
+            soundFX.playCorrectAnswer(1);
+            setStage('ENTER_NAME');
+            setLastVoiceAction(
+              `Contestant #${st.contestantNumber} ready! Speak or type the contestant's name, then say "Start game".`
+            );
+          } else {
+            triggerRandomSpin();
+          }
+          return;
+        }
+        return;
+      }
+
+      // 2. STAGE: ENTER_NAME (Host says the contestant's name or "start game")
       if (st.stage === 'ENTER_NAME') {
         if (!isFinal) return;
         if (
@@ -582,14 +720,11 @@ export default function MillionaireStudioPage() {
           clean === 'continue' ||
           clean === 'play'
         ) {
-          if (st.contestantName.trim()) {
-            startGameWithContestant();
-          }
+          startGameWithContestant();
           return;
         }
-        // Extract spoken name (strip "name is" / "contestant is" prefix if spoken)
         const nameMatch = rawText
-          .replace(/^(the\s+)?(contestant\s+)?(name\s+is|call|user)\s+/i, '')
+          .replace(/^(the\s+)?(contestant\s+)?(name\s+is|enter\s+name|call|user)\s+/i, '')
           .replace(/\b(start game|proceed|continue)\b/gi, '')
           .trim();
         if (nameMatch.length >= 2) {
@@ -604,7 +739,6 @@ export default function MillionaireStudioPage() {
         (st.stage === 'WALKED_AWAY' || st.stage === 'LOST_GAME' || st.stage === 'WON_JACKPOT') &&
         isFinal
       ) {
-        // Also support updating winner name on WON_JACKPOT if host says "<Name> has won 10,000 naira"
         if (st.stage === 'WON_JACKPOT') {
           const wonMatch = rawText.match(/([a-zA-Z\s]{2,35}?)\s+has\s+won/i);
           if (wonMatch && wonMatch[1]) {
@@ -629,7 +763,7 @@ export default function MillionaireStudioPage() {
       // 3. STAGE: CONGRATULATIONS_STEP (Between questions: "next"/"continue" or "walk away")
       if (st.stage === 'CONGRATULATIONS_STEP' && isFinal) {
         if (clean.includes('walk away') || clean.includes('stop here')) {
-          handleWalkAway();
+          requestConfirmAction('WALK_AWAY');
           return;
         }
         if (
@@ -645,7 +779,6 @@ export default function MillionaireStudioPage() {
 
       // 4. STAGE: PLAYING
       if (st.stage === 'PLAYING') {
-        // Check Audience Vote voice override: "the most answer that the audience votes is A/B/C/D"
         const audLeaderMatch = clean.match(
           /(?:audience\s+votes?\s+(?:is\s+)?|most\s+answer.*?\s+is\s+)(?:option\s+)?([abcd])\b/i
         );
@@ -655,7 +788,7 @@ export default function MillionaireStudioPage() {
           return;
         }
 
-        // Check Lifelines first
+        // Lifelines & Walk Away -> Open Confirmation Modal with Red Cancel Button!
         if (
           clean.includes('remove two options') ||
           clean.includes('remove 2 options') ||
@@ -663,7 +796,7 @@ export default function MillionaireStudioPage() {
           clean.includes('50 50') ||
           clean.includes('50/50')
         ) {
-          triggerFiftyFifty();
+          requestConfirmAction('FIFTY_FIFTY');
           return;
         }
 
@@ -674,7 +807,7 @@ export default function MillionaireStudioPage() {
           clean.includes('phone a friend') ||
           clean.includes('call a friend')
         ) {
-          triggerPhoneAFriend();
+          requestConfirmAction('PHONE_FRIEND');
           return;
         }
 
@@ -683,12 +816,12 @@ export default function MillionaireStudioPage() {
           clean.includes('ask the audience') ||
           clean.includes('poll the audience')
         ) {
-          triggerAudienceVote();
+          requestConfirmAction('AUDIENCE_VOTE');
           return;
         }
 
         if (clean.includes('walk away') && isFinal) {
-          handleWalkAway();
+          requestConfirmAction('WALK_AWAY');
           return;
         }
 
@@ -704,7 +837,7 @@ export default function MillionaireStudioPage() {
           return;
         }
 
-        // Check "Computer lock option A / B / C / D" or "lock in A / B / C / D"
+        // Check "Computer lock option A / B / C / D"
         const lockMatch = clean.match(
           /(?:computer\s+)?(?:lock(?:\s+in|\s+on)?|locking(?:\s+in|\s+on)?|select|choose|highlight)(?:\s+option)?\s+([abcd])\b/i
         );
@@ -714,7 +847,6 @@ export default function MillionaireStudioPage() {
           return;
         }
 
-        // Also match "option A/B/C/D" when spoken clearly
         const optionOnlyMatch = clean.match(/\boption\s+([abcd])\b/i);
         if (optionOnlyMatch && isFinal) {
           const letter = optionOnlyMatch[1].toUpperCase() as OptionKey;
@@ -724,16 +856,16 @@ export default function MillionaireStudioPage() {
       }
     },
     [
+      handleCancelPendingAction,
+      handleConfirmPendingAction,
       handleFinalAnswer,
       handleForceAudienceLeader,
       handleLockOption,
       handleNextQuestion,
       handleResetForNewContestant,
-      handleWalkAway,
+      requestConfirmAction,
       startGameWithContestant,
-      triggerAudienceVote,
-      triggerFiftyFifty,
-      triggerPhoneAFriend,
+      triggerRandomSpin,
     ]
   );
 
@@ -785,9 +917,7 @@ export default function MillionaireStudioPage() {
       }
     };
 
-    recognition.onerror = () => {
-      // Automatically recovers on end
-    };
+    recognition.onerror = () => { };
 
     recognition.onend = () => {
       if (!isUnmounted && micEnabled) {
@@ -825,16 +955,53 @@ export default function MillionaireStudioPage() {
   const totalAudienceVotes =
     audienceVotes.A + audienceVotes.B + audienceVotes.C + audienceVotes.D;
 
+  // Confirmation Modal Details
+  const getConfirmModalCopy = (act: PendingConfirmAction) => {
+    switch (act) {
+      case 'WALK_AWAY': {
+        const walkAmt =
+          stage === 'CONGRATULATIONS_STEP' ? currentQuestionPrize : previousWonAmount;
+        return {
+          title: 'Confirm Walk Away?',
+          desc: `Are you sure you want to walk away right now with ${formatMoney(
+            walkAmt,
+            config.currencySymbol
+          )} and end the game?`,
+          confirmText: `Yes, Walk Away with ${formatMoney(walkAmt, config.currencySymbol)}`,
+        };
+      }
+      case 'FIFTY_FIFTY':
+        return {
+          title: 'Confirm 50:50 Lifeline?',
+          desc: 'Are you sure you want the computer to remove two incorrect options? This lifeline can only be used once per game.',
+          confirmText: 'Yes, Remove Two Options',
+        };
+      case 'PHONE_FRIEND':
+        return {
+          title: 'Confirm Phone a Friend (1:10)?',
+          desc: 'Are you sure you want to call a friend now? The 1 minute 10 seconds countdown timer will start immediately upon confirmation.',
+          confirmText: 'Yes, Start 1:10 Call Timer',
+        };
+      case 'AUDIENCE_VOTE':
+        return {
+          title: 'Confirm Audience & System Vote?',
+          desc: 'Are you sure you want to open the Audience QR Poll & System AI Vote for this question? This lifeline can only be used once.',
+          confirmText: 'Yes, Launch Audience & System Vote',
+        };
+      default:
+        return { title: '', desc: '', confirmText: 'Confirm' };
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col justify-between bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-blue-950 via-slate-950 to-black text-white select-none">
       {/* ==================== TOP STUDIO HEADER & VOICE HUD ==================== */}
       <header className="w-full border-b border-amber-500/25 bg-slate-950/85 backdrop-blur-md px-4 py-3 z-30">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          {/* Brand Logo */}
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-amber-500 via-yellow-300 to-amber-600 p-0.5 shadow-lg shadow-amber-500/30">
               <div className="w-full h-full rounded-full bg-blue-950 flex items-center justify-center font-black text-amber-400 text-lg">
-                ₦
+                {config.currencySymbol}
               </div>
             </div>
             <div>
@@ -849,7 +1016,7 @@ export default function MillionaireStudioPage() {
                     ID #{contestantNumber} {contestantName ? `(${contestantName})` : ''}
                   </span>
                 ) : (
-                  'Awaiting Contestant Login'
+                  'Spin Contestant ID (001–100)'
                 )}
               </p>
             </div>
@@ -859,11 +1026,10 @@ export default function MillionaireStudioPage() {
           <div className="flex-1 max-w-xl mx-auto hidden md:flex items-center gap-3 bg-slate-900/90 border border-slate-800 rounded-2xl px-3.5 py-2">
             <button
               onClick={() => setMicEnabled(!micEnabled)}
-              className={`p-2 rounded-xl transition flex items-center gap-1.5 text-xs font-bold shrink-0 ${
-                micEnabled
+              className={`p-2 rounded-xl transition flex items-center gap-1.5 text-xs font-bold shrink-0 ${micEnabled
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                   : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-              }`}
+                }`}
               title="Toggle Host Voice Activation"
             >
               {micEnabled ? (
@@ -879,9 +1045,7 @@ export default function MillionaireStudioPage() {
               )}
             </button>
             <div className="min-w-0 flex-1">
-              <p className="text-[11px] text-amber-400 font-semibold truncate">
-                {lastVoiceAction}
-              </p>
+              <p className="text-[11px] text-amber-400 font-semibold truncate">{lastVoiceAction}</p>
               <p className="text-[11px] text-slate-400 truncate">
                 {liveTranscript ? `Heard: "${liveTranscript}"` : 'Listening for host voice commands...'}
               </p>
@@ -892,11 +1056,10 @@ export default function MillionaireStudioPage() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => setMicEnabled(!micEnabled)}
-              className={`md:hidden p-2.5 rounded-xl border ${
-                micEnabled
+              className={`md:hidden p-2.5 rounded-xl border ${micEnabled
                   ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                   : 'bg-slate-900 border-slate-800 text-slate-400'
-              }`}
+                }`}
               title="Toggle Voice Recognition"
             >
               {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
@@ -911,7 +1074,11 @@ export default function MillionaireStudioPage() {
               className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300"
               title="Toggle Studio Sound Effects"
             >
-              {isMuted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-amber-400" />}
+              {isMuted ? (
+                <VolumeX className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-amber-400" />
+              )}
             </button>
 
             <button
@@ -935,88 +1102,101 @@ export default function MillionaireStudioPage() {
 
       {/* ==================== MAIN STUDIO STAGE ==================== */}
       <main className="flex-1 flex flex-col justify-center max-w-7xl w-full mx-auto p-4 sm:p-6">
-        {/* STAGE 1: CONTESTANT RANDOM NUMBER LOGIN (Starting with 0) */}
+        {/* STAGE 1: RANDOM NUMBER SEARCH GENERATOR (Configured Range from Admin, e.g. 1 to 125) */}
         {stage === 'ENTER_NUMBER' && (
           <div className="max-w-lg w-full mx-auto bg-slate-900/90 border-2 border-amber-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl backdrop-blur-xl text-center space-y-6">
             <div className="w-20 h-20 rounded-full bg-gradient-to-b from-amber-400 to-amber-600 p-1 mx-auto shadow-xl shadow-amber-500/30">
               <div className="w-full h-full rounded-full bg-blue-950 flex items-center justify-center">
-                <Mic className="w-9 h-9 text-amber-400 animate-pulse" />
+                <Search
+                  className={`w-10 h-10 text-amber-400 ${isSpinningNumber ? 'animate-spin' : 'animate-pulse'
+                    }`}
+                />
               </div>
             </div>
 
             <div>
               <span className="px-3 py-1 rounded-full text-xs font-bold uppercase tracking-widest bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                Step 1 • Voice or Keypad ID Login
+                Contestant Number Generator ({config.minContestantNumber ?? 1} – {config.maxContestantNumber ?? 125})
               </span>
               <h2 className="text-2xl sm:text-3xl font-black text-white mt-3">
-                Call Out Contestant Number
+                Search for a Contestant
               </h2>
               <p className="text-xs sm:text-sm text-slate-300 mt-1">
-                Host: Speak any number starting with <strong className="text-amber-400">0</strong> into the microphone (e.g.,{' '}
-                <code className="text-amber-300">0 0 6</code>, <code className="text-amber-300">0 1 3</code>, or{' '}
-                <code className="text-amber-300">0 1 0 0</code>). It types out live and logs in automatically!
+                Click <strong className="text-amber-400">&quot;Search&quot;</strong> (or say{' '}
+                <strong className="text-amber-400">&quot;Search&quot;</strong>) to randomly animate and select a contestant number between{' '}
+                <code className="text-amber-300">{config.minContestantNumber ?? 1}</code> and{' '}
+                <code className="text-amber-300">{config.maxContestantNumber ?? 125}</code>.
               </p>
             </div>
 
-            {/* Glowing Digital Display */}
-            <div className="relative">
-              <input
-                type="text"
-                value={contestantNumber}
-                onChange={(e) => {
-                  const val = e.target.value.replace(/[^0-9]/g, '');
-                  const withZero = val && !val.startsWith('0') ? `0${val}` : val;
-                  setContestantNumber(withZero.slice(0, 6));
-                  soundFX.playKeyBeep(withZero.length);
-                }}
-                placeholder="0 0 6"
-                className="w-full text-center font-mono text-4xl sm:text-5xl font-black tracking-[0.25em] py-4 px-6 rounded-2xl bg-slate-950 border-2 border-amber-400/60 text-amber-400 focus:outline-none focus:border-amber-300 shadow-inner"
-              />
+            {/* Boldly Displayed Random Number Animation Screen */}
+            <div
+              className={`relative py-8 px-6 rounded-3xl bg-slate-950 border-2 transition-all duration-200 ${isSpinningNumber
+                  ? 'border-amber-400 shadow-[0_0_50px_rgba(234,179,8,0.55)] scale-[1.03]'
+                  : contestantNumber
+                    ? 'border-emerald-400 shadow-[0_0_45px_rgba(16,185,129,0.4)]'
+                    : 'border-amber-500/40'
+                }`}
+            >
+              <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-slate-400 mb-2">
+                {isSpinningNumber
+                  ? '🔍 Searching Random Number...'
+                  : contestantNumber
+                    ? '✓ Selected Contestant Number'
+                    : `Range: ${config.minContestantNumber ?? 1} – ${config.maxContestantNumber ?? 125}`}
+              </p>
+              <div
+                className={`font-mono text-6xl sm:text-7xl font-black tracking-[0.2em] transition-transform ${isSpinningNumber
+                    ? 'text-amber-300 scale-105'
+                    : contestantNumber
+                      ? 'text-emerald-400 drop-shadow-[0_0_20px_rgba(16,185,129,0.5)]'
+                      : 'text-slate-600'
+                  }`}
+              >
+                {contestantNumber || spinPreviewNumber}
+              </div>
             </div>
 
-            {/* On-screen Keypad for Quick Touch/Mouse Use */}
-            <div className="grid grid-cols-5 gap-2">
-              {['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
+            {/* Buttons: Search initially, then Search Again + Enter Name once a number is selected */}
+            {!contestantNumber ? (
+              <button
+                type="button"
+                disabled={isSpinningNumber}
+                onClick={triggerRandomSpin}
+                className="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 font-black text-base uppercase tracking-wider hover:brightness-110 transition shadow-lg shadow-amber-500/25 flex items-center justify-center gap-2.5 disabled:opacity-50"
+              >
+                <Search className={`w-5 h-5 ${isSpinningNumber ? 'animate-spin' : ''}`} />
+                {isSpinningNumber ? 'Searching...' : 'Search'}
+              </button>
+            ) : (
+              <div className="flex flex-col sm:flex-row gap-3">
                 <button
-                  key={digit}
                   type="button"
-                  onClick={() => {
-                    setContestantNumber((prev) => {
-                      const next = prev + digit;
-                      const formatted = next.startsWith('0') ? next : `0${next}`;
-                      soundFX.playKeyBeep(formatted.length);
-                      return formatted.slice(0, 6);
-                    });
-                  }}
-                  className="py-3 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 font-mono font-black text-lg border border-slate-700 transition"
+                  disabled={isSpinningNumber}
+                  onClick={triggerRandomSpin}
+                  className="flex-1 py-4 px-5 rounded-2xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-amber-300 border-2 border-amber-400/60 font-black uppercase tracking-wider transition flex items-center justify-center gap-2 disabled:opacity-50"
                 >
-                  {digit}
+                  <RefreshCw className={`w-5 h-5 ${isSpinningNumber ? 'animate-spin' : ''}`} />
+                  Search Again
                 </button>
-              ))}
-            </div>
 
-            <div className="flex gap-3">
-              <button
-                type="button"
-                onClick={() => setContestantNumber('')}
-                className="px-4 py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold uppercase tracking-wider"
-              >
-                Clear
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const num = contestantNumber.trim() || '006';
-                  const normalized = num.startsWith('0') ? num : `0${num}`;
-                  setContestantNumber(normalized);
-                  soundFX.playCorrectAnswer(1);
-                  setStage('ENTER_NAME');
-                }}
-                className="flex-1 py-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 font-black uppercase tracking-wider hover:brightness-110 transition shadow-lg shadow-amber-500/20"
-              >
-                Login Contestant #{contestantNumber || '006'} →
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={isSpinningNumber}
+                  onClick={() => {
+                    soundFX.playCorrectAnswer(1);
+                    setStage('ENTER_NAME');
+                    setLastVoiceAction(
+                      `Contestant #${contestantNumber} ready! Speak or type the contestant's name.`
+                    );
+                  }}
+                  className="flex-1 py-4 px-5 rounded-2xl bg-gradient-to-r from-emerald-400 to-teal-400 text-slate-950 font-black uppercase tracking-wider hover:brightness-110 transition shadow-lg shadow-emerald-500/30 flex items-center justify-center gap-2"
+                >
+                  <UserCheck className="w-5 h-5" />
+                  Enter Name
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1029,14 +1209,14 @@ export default function MillionaireStudioPage() {
 
             <div>
               <span className="px-3 py-1 rounded-full text-xs font-bold uppercase tracking-widest bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                Contestant ID #{contestantNumber} Logged In
+                Contestant ID #{contestantNumber} Selected
               </span>
               <h2 className="text-2xl sm:text-3xl font-black text-white mt-3">
-                What is the Contestant&apos;s Name?
+                Enter Contestant&apos;s Name
               </h2>
               <p className="text-xs sm:text-sm text-slate-300 mt-1">
-                Speak the contestant&apos;s name into the mic (or type it below) so it populates on the game board, leaderboard, and the{' '}
-                {formatMoney(config.maxPrize, config.currencySymbol)} winner&apos;s check!
+                Speak or type the contestant&apos;s name below, then say{' '}
+                <strong className="text-amber-300">&quot;Start game&quot;</strong> or click Start!
               </p>
             </div>
 
@@ -1051,7 +1231,7 @@ export default function MillionaireStudioPage() {
                 type="text"
                 value={contestantName}
                 onChange={(e) => setContestantName(e.target.value)}
-                placeholder="e.g. Blessing Igbi"
+                placeholder="e.g. Jude Nwadiogor"
                 autoFocus
                 className="w-full text-center text-2xl font-bold py-4 px-5 rounded-2xl bg-slate-950 border-2 border-amber-400/60 text-white focus:outline-none focus:border-amber-300"
               />
@@ -1060,12 +1240,11 @@ export default function MillionaireStudioPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    setContestantNumber('');
                     setStage('ENTER_NUMBER');
                   }}
                   className="px-4 py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold uppercase"
                 >
-                  ← Back
+                  ← Spin Again
                 </button>
                 <button
                   type="submit"
@@ -1084,27 +1263,24 @@ export default function MillionaireStudioPage() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
             {/* LEFT / CENTER 8 COLUMNS: LIFELINES, STUDIO STAGE, QUESTION & 4 OPTIONS */}
             <div className="lg:col-span-8 flex flex-col justify-between space-y-5">
-              {/* Top Lifelines Bar + Walk Away */}
+              {/* Top Lifelines Bar + Walk Away (All trigger Confirmation Modal!) */}
               <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/80 border border-slate-800 rounded-2xl p-3 sm:p-4">
                 <div className="flex flex-wrap items-center gap-2.5">
                   {/* Lifeline 1: 50:50 ("Computer, remove two options") */}
                   <button
                     type="button"
                     disabled={fiftyFiftyUsed || stage !== 'PLAYING'}
-                    onClick={triggerFiftyFifty}
-                    className={`relative px-4 py-2.5 rounded-full font-black text-xs sm:text-sm border-2 transition flex items-center gap-2 ${
-                      fiftyFiftyUsed
+                    onClick={() => requestConfirmAction('FIFTY_FIFTY')}
+                    className={`relative px-4 py-2.5 rounded-full font-black text-xs sm:text-sm border-2 transition flex items-center gap-2 ${fiftyFiftyUsed
                         ? 'bg-slate-950 text-slate-600 border-slate-800 cursor-not-allowed'
                         : 'bg-blue-950 hover:bg-amber-500 hover:text-slate-950 text-amber-300 border-amber-400 shadow-lg shadow-amber-500/15'
-                    }`}
+                      }`}
                     title='Voice: "Computer, remove two options" or "50:50"'
                   >
                     <Split className="w-4 h-4" />
                     <span>50:50 (Remove 2)</span>
                     {fiftyFiftyUsed && (
-                      <span className="
-                        absolute inset-0 flex items-center justify-center text-rose-500 font-black text-2xl
-                      ">
+                      <span className="absolute inset-0 flex items-center justify-center text-rose-500 font-black text-2xl">
                         ✕
                       </span>
                     )}
@@ -1114,12 +1290,11 @@ export default function MillionaireStudioPage() {
                   <button
                     type="button"
                     disabled={phoneFriendUsed || stage !== 'PLAYING'}
-                    onClick={triggerPhoneAFriend}
-                    className={`relative px-4 py-2.5 rounded-full font-black text-xs sm:text-sm border-2 transition flex items-center gap-2 ${
-                      phoneFriendUsed
+                    onClick={() => requestConfirmAction('PHONE_FRIEND')}
+                    className={`relative px-4 py-2.5 rounded-full font-black text-xs sm:text-sm border-2 transition flex items-center gap-2 ${phoneFriendUsed
                         ? 'bg-slate-950 text-slate-600 border-slate-800 cursor-not-allowed'
                         : 'bg-blue-950 hover:bg-amber-500 hover:text-slate-950 text-amber-300 border-amber-400 shadow-lg shadow-amber-500/15'
-                    }`}
+                      }`}
                     title='Voice: "Friend is being called" or "Calling in progress"'
                   >
                     <PhoneCall className="w-4 h-4" />
@@ -1131,20 +1306,19 @@ export default function MillionaireStudioPage() {
                     )}
                   </button>
 
-                  {/* Lifeline 3: Audience Vote ("Audience vote" - QR Code + Graph) */}
+                  {/* Lifeline 3: Audience Vote ("Audience vote" - QR Code + System AI Vote) */}
                   <button
                     type="button"
                     disabled={audienceVoteUsed || stage !== 'PLAYING'}
-                    onClick={triggerAudienceVote}
-                    className={`relative px-4 py-2.5 rounded-full font-black text-xs sm:text-sm border-2 transition flex items-center gap-2 ${
-                      audienceVoteUsed
+                    onClick={() => requestConfirmAction('AUDIENCE_VOTE')}
+                    className={`relative px-4 py-2.5 rounded-full font-black text-xs sm:text-sm border-2 transition flex items-center gap-2 ${audienceVoteUsed
                         ? 'bg-slate-950 text-slate-600 border-slate-800 cursor-not-allowed'
                         : 'bg-blue-950 hover:bg-amber-500 hover:text-slate-950 text-amber-300 border-amber-400 shadow-lg shadow-amber-500/15'
-                    }`}
+                      }`}
                     title='Voice: "Audience vote"'
                   >
                     <Users className="w-4 h-4" />
-                    <span>Audience Vote (QR)</span>
+                    <span>Audience Vote (QR + AI)</span>
                     {audienceVoteUsed && (
                       <span className="absolute inset-0 flex items-center justify-center text-rose-500 font-black text-2xl">
                         ✕
@@ -1153,10 +1327,10 @@ export default function MillionaireStudioPage() {
                   </button>
                 </div>
 
-                {/* Walk Away Button */}
+                {/* Walk Away Button (Opens Confirmation Modal with Red Cancel Button) */}
                 <button
                   type="button"
-                  onClick={handleWalkAway}
+                  onClick={() => requestConfirmAction('WALK_AWAY')}
                   className="px-4 py-2.5 rounded-xl bg-rose-950/80 hover:bg-rose-800 text-rose-200 border border-rose-500/40 text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition"
                 >
                   <LogOut className="w-4 h-4" />
@@ -1164,7 +1338,7 @@ export default function MillionaireStudioPage() {
                 </button>
               </div>
 
-              {/* PHONE A FRIEND FLOATING 1:10 COUNTDOWN BANNER (Auto-triggered by voice or click) */}
+              {/* PHONE A FRIEND FLOATING 1:10 COUNTDOWN BANNER */}
               {phoneTimerActive && (
                 <div className="p-4 rounded-2xl bg-gradient-to-r from-amber-500/25 via-blue-950 to-amber-500/25 border-2 border-amber-400 flex items-center justify-between shadow-2xl animate-pulseGlow">
                   <div className="flex items-center gap-3">
@@ -1182,11 +1356,10 @@ export default function MillionaireStudioPage() {
                   </div>
                   <div className="flex items-center gap-3">
                     <span
-                      className={`font-mono text-3xl sm:text-4xl font-black px-4 py-1.5 rounded-xl bg-slate-950 border ${
-                        phoneSecondsLeft <= 10
+                      className={`font-mono text-3xl sm:text-4xl font-black px-4 py-1.5 rounded-xl bg-slate-950 border ${phoneSecondsLeft <= 10
                           ? 'text-rose-400 border-rose-500 animate-ping'
                           : 'text-amber-400 border-amber-400/50'
-                      }`}
+                        }`}
                     >
                       {String(Math.floor(phoneSecondsLeft / 60)).padStart(2, '0')}:
                       {String(phoneSecondsLeft % 60).padStart(2, '0')}
@@ -1228,7 +1401,7 @@ export default function MillionaireStudioPage() {
                   <div className="flex flex-wrap justify-center gap-4 pt-2">
                     <button
                       type="button"
-                      onClick={handleWalkAway}
+                      onClick={() => requestConfirmAction('WALK_AWAY')}
                       className="px-6 py-3.5 rounded-2xl bg-slate-800 hover:bg-rose-900/80 text-rose-200 border border-rose-500/40 font-bold text-sm uppercase tracking-wider transition"
                     >
                       Walk Away with {formatMoney(currentQuestionPrize, config.currencySymbol)}
@@ -1269,7 +1442,6 @@ export default function MillionaireStudioPage() {
 
               {/* ICONIC MILLIONAIRE LOWER-THIRD QUESTION & 4 OPTIONS */}
               <div className="space-y-4">
-                {/* Question Hex Box */}
                 <div className="relative p-0.5 rounded-3xl bg-gradient-to-r from-amber-500/70 via-blue-400/70 to-amber-500/70 shadow-2xl">
                   <div className="bg-gradient-to-b from-slate-900 via-blue-950 to-slate-950 rounded-[22px] px-6 py-6 sm:py-8 text-center">
                     <p className="text-lg sm:text-2xl font-extrabold text-white leading-snug">
@@ -1286,12 +1458,6 @@ export default function MillionaireStudioPage() {
                     const isFinalized = finalizedOption === key;
                     const isCorrectAnswer = currentQuestion.answer === key;
 
-                    // Determine visual state:
-                    // 1. If removed by 50:50 -> dimmed & empty
-                    // 2. If answerOutcome === 'WRONG' and isCorrectAnswer -> flash Green so player sees right answer
-                    // 3. If answerOutcome === 'WRONG' and isFinalized -> Red
-                    // 4. If isFinalized (Final Answer said) -> Green!
-                    // 5. If isLocked ("Computer lock option X") -> Yellow/Amber!
                     let boxClasses =
                       'bg-slate-900/95 hover:bg-blue-950/90 border-2 border-blue-400/50 text-white';
                     let badgeClasses = 'bg-blue-950 text-amber-400 border border-amber-400/40';
@@ -1309,12 +1475,10 @@ export default function MillionaireStudioPage() {
                         'bg-gradient-to-r from-emerald-600 to-green-500 border-2 border-emerald-200 text-slate-950 font-black animate-pulse';
                       badgeClasses = 'bg-slate-950 text-emerald-400';
                     } else if (isFinalized) {
-                      // GREEN when Final Answer is triggered!
                       boxClasses =
                         'bg-gradient-to-r from-emerald-500 via-green-400 to-emerald-500 border-2 border-white text-slate-950 font-black shadow-xl shadow-emerald-500/40';
                       badgeClasses = 'bg-slate-950 text-emerald-400';
                     } else if (isLocked) {
-                      // YELLOW/ORANGE when Computer Locks Option!
                       boxClasses =
                         'bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 border-2 border-white text-slate-950 font-black shadow-xl shadow-amber-500/40 animate-pulseGlow';
                       badgeClasses = 'bg-slate-950 text-amber-400';
@@ -1335,7 +1499,7 @@ export default function MillionaireStudioPage() {
                           >
                             {key}:
                           </span>
-                          <span className="text-base sm:text-lg font-bold truncate">
+                          <span className="text-base sm:text-lg font-bold">
                             {isRemoved ? '— Removed —' : currentQuestion.options[key]}
                           </span>
                         </div>
@@ -1392,7 +1556,7 @@ export default function MillionaireStudioPage() {
 
                 <div className="space-y-1.5">
                   {[...ladder].reverse().map((amt, revIdx) => {
-                    const qIdx = 9 - revIdx; // 9 down to 0
+                    const qIdx = 9 - revIdx;
                     const qNum = qIdx + 1;
                     const isCurrent = qIdx === currentLevelIdx;
                     const isPassed = qIdx < currentLevelIdx;
@@ -1401,15 +1565,14 @@ export default function MillionaireStudioPage() {
                     return (
                       <div
                         key={qNum}
-                        className={`flex items-center justify-between px-3.5 py-2 rounded-xl font-bold text-xs sm:text-sm transition ${
-                          isCurrent
+                        className={`flex items-center justify-between px-3.5 py-2 rounded-xl font-bold text-xs sm:text-sm transition ${isCurrent
                             ? 'bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 font-black shadow-lg shadow-amber-500/25 scale-[1.02]'
                             : isPassed
-                            ? 'bg-emerald-950/50 text-emerald-400 border border-emerald-500/30'
-                            : isJackpot
-                            ? 'bg-slate-950/90 text-amber-300 border border-amber-500/30'
-                            : 'bg-slate-950/50 text-slate-400 border border-slate-800/60'
-                        }`}
+                              ? 'bg-emerald-950/50 text-emerald-400 border border-emerald-500/30'
+                              : isJackpot
+                                ? 'bg-slate-950/90 text-amber-300 border border-amber-500/30'
+                                : 'bg-slate-950/50 text-slate-400 border border-slate-800/60'
+                          }`}
                       >
                         <span className="flex items-center gap-2">
                           <span className="w-6 text-right font-mono">{qNum}</span>
@@ -1431,6 +1594,7 @@ export default function MillionaireStudioPage() {
                   <HelpCircle className="w-3.5 h-3.5" />
                   Host Voice Prompts:
                 </p>
+                <p>• &quot;Generate&quot; or &quot;Spin&quot; → &quot;Enter name&quot;</p>
                 <p>• &quot;Computer, lock option A / B / C / D&quot;</p>
                 <p>• &quot;Final answer A / B / C / D&quot;</p>
                 <p>• &quot;Computer, remove two options&quot;</p>
@@ -1531,7 +1695,7 @@ export default function MillionaireStudioPage() {
           </div>
         )}
 
-        {/* STAGE 6: 10,000 NAIRA GRAND JACKPOT WINNER + GIANT BANK CHECK */}
+        {/* STAGE 6: GRAND JACKPOT WINNER + GIANT BANK CHECK */}
         {stage === 'WON_JACKPOT' && (
           <div className="max-w-4xl w-full mx-auto space-y-6">
             <div className="text-center space-y-2">
@@ -1548,10 +1712,9 @@ export default function MillionaireStudioPage() {
               </p>
             </div>
 
-            {/* GIANT PRESENTATIONWINNER CHECK (CHEQUE) */}
+            {/* GIANT PRESENTATION WINNER CHECK (CHEQUE) */}
             <div className="relative rounded-3xl p-1 bg-gradient-to-r from-amber-400 via-yellow-200 to-amber-500 shadow-[0_0_60px_rgba(234,179,8,0.45)]">
               <div className="rounded-[22px] bg-gradient-to-br from-amber-50 via-yellow-50 to-emerald-50 text-slate-900 p-6 sm:p-10 border-4 border-dashed border-amber-700/40 space-y-6">
-                {/* Check Top Row */}
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b-2 border-slate-300 pb-4">
                   <div className="flex items-center gap-3">
                     <div className="w-12 h-12 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center font-black text-2xl">
@@ -1576,7 +1739,6 @@ export default function MillionaireStudioPage() {
                   </div>
                 </div>
 
-                {/* Pay to the Order Of */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
                   <div className="md:col-span-8 space-y-1">
                     <label className="text-xs font-extrabold uppercase tracking-wider text-slate-500 block">
@@ -1600,19 +1762,18 @@ export default function MillionaireStudioPage() {
                   </div>
                 </div>
 
-                {/* Amount in Words & Authorized Signature */}
                 <div className="flex flex-wrap items-end justify-between gap-4 pt-4 border-t border-slate-300">
                   <div>
                     <p className="text-xs font-bold uppercase text-slate-500">
                       STATUS: VERIFIED 10/10 QUESTIONS CORRECT
                     </p>
                     <p className="font-mono text-xs text-slate-600 mt-1">
-                       routing: 000{contestantNumber} • • • 10000 • • • {new Date().getFullYear()}
+                      routing: 000{contestantNumber} • • • 10000 • • • {new Date().getFullYear()}
                     </p>
                   </div>
                   <div className="text-right">
                     <p className="font-serif italic text-xl font-bold text-slate-800 border-b border-slate-600 px-6">
-                      Studio Host & Chief Adjudicator
+                      Studio Host &amp; Chief Adjudicator
                     </p>
                     <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
                       AUTHORIZED SIGNATURE
@@ -1632,12 +1793,12 @@ export default function MillionaireStudioPage() {
                 className="px-6 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold text-sm border border-amber-400/40 flex items-center gap-2"
               >
                 <Sparkles className="w-4 h-4" />
-                Replay Winner Sound & Confetti
+                Replay Winner Sound &amp; Confetti
               </button>
               <button
                 type="button"
                 onClick={handleResetForNewContestant}
-                className="px-8 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 font-black text-sm uppercase tracking-wider hover:brightness-110 transition flex items-center gap-2 shadow-lg shadow-amber-500/30"
+                className="px-8 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 font-black text-sm uppercase tracking-wider hover:brightness-110 transition flex items-center justify-center gap-2 shadow-lg shadow-amber-500/30"
               >
                 <RefreshCw className="w-4 h-4" />
                 Play Again / Next Contestant
@@ -1647,7 +1808,51 @@ export default function MillionaireStudioPage() {
         )}
       </main>
 
-      {/* ==================== AUDIENCE VOTE MODAL (QR CODE -> 20s BAR GRAPH) ==================== */}
+      {/* ==================== CONFIRMATION MODAL (WALK AWAY, 50:50, PHONE FRIEND, AUDIENCE VOTE) ==================== */}
+      {pendingAction !== null && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border-2 border-amber-400 rounded-3xl p-6 sm:p-8 shadow-2xl text-center space-y-5">
+            <div className="w-16 h-16 rounded-full bg-amber-500/20 border-2 border-amber-400 flex items-center justify-center mx-auto text-amber-400">
+              <AlertTriangle className="w-8 h-8" />
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-2xl font-black text-white">
+                {getConfirmModalCopy(pendingAction).title}
+              </h3>
+              <p className="text-sm text-slate-300 leading-relaxed">
+                {getConfirmModalCopy(pendingAction).desc}
+              </p>
+              <p className="text-xs text-amber-300 pt-1">
+                Voice: Say <strong>&quot;Confirm&quot;</strong> / <strong>&quot;Yes&quot;</strong> or{' '}
+                <strong className="text-rose-400">&quot;Cancel&quot;</strong>
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3 pt-2">
+              {/* RED CANCEL BUTTON */}
+              <button
+                type="button"
+                onClick={handleCancelPendingAction}
+                className="flex-1 py-3.5 px-5 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-black text-sm uppercase tracking-wider transition shadow-lg shadow-rose-600/30"
+              >
+                ✕ Cancel
+              </button>
+
+              {/* CONFIRM BUTTON */}
+              <button
+                type="button"
+                onClick={handleConfirmPendingAction}
+                className="flex-1 py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-400 to-teal-400 text-slate-950 font-black text-sm uppercase tracking-wider hover:brightness-110 transition shadow-lg shadow-emerald-500/30"
+              >
+                {getConfirmModalCopy(pendingAction).confirmText}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== AUDIENCE & SYSTEM AI VOTE MODAL (QR CODE -> 20s BAR GRAPH) ==================== */}
       {audienceModalPhase !== 'CLOSED' && currentQuestion && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
           <div className="w-full max-w-2xl bg-slate-900 border-2 border-amber-400 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6">
@@ -1663,14 +1868,12 @@ export default function MillionaireStudioPage() {
                 <div>
                   <h3 className="text-lg sm:text-xl font-black text-white">
                     {audienceModalPhase === 'VOTING'
-                      ? 'Scan QR Code to Vote Now!'
-                      : 'Official Audience Vote Results'}
+                      ? 'Scan QR Code to Vote • System AI Voting Active!'
+                      : 'Official Audience & System AI Vote Graph'}
                   </h3>
                   <p className="text-xs text-slate-400">
                     {audienceModalPhase === 'VOTING'
-                      ? `Audience members: Scan the QR code with your phone camera to vote for Question #${
-                          currentLevelIdx + 1
-                        }`
+                      ? `System AI has voted for the most suitable answer. Scan the QR code to add audience votes!`
                       : `Auto-closing graph in ${audienceGraphSecondsLeft}s — Host can now say "Computer, lock option..."`}
                   </p>
                 </div>
@@ -1693,24 +1896,31 @@ export default function MillionaireStudioPage() {
                   </p>
                 </div>
 
-                {/* Live Incoming Count & Host Controls */}
-                <div className="space-y-4">
+                {/* Live Incoming Count & System AI Vote Controls */}
+                <div className="space-y-3.5">
                   <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-center">
                     <p className="text-xs uppercase tracking-widest text-slate-400">
-                      Total Votes Recorded So Far
+                      Total Votes Recorded (System AI + QR)
                     </p>
                     <p className="text-4xl font-black text-emerald-400 mt-1">
                       {totalAudienceVotes}
                     </p>
+                    {systemRecommendedOpt && (
+                      <p className="text-xs text-amber-300 font-semibold mt-1 flex items-center justify-center gap-1">
+                        <Bot className="w-3.5 h-3.5" />
+                        System AI Pick: Option {systemRecommendedOpt}
+                      </p>
+                    )}
                   </div>
 
-                  <p className="text-xs text-slate-300 leading-relaxed">
-                    Or Host can say:{' '}
-                    <strong className="text-amber-300">
-                      &quot;The most answer that the audience votes is A / B / C / D&quot;
-                    </strong>{' '}
-                    or click an option below to tally immediately:
-                  </p>
+                  <button
+                    type="button"
+                    onClick={handleAddSystemAIVote}
+                    className="w-full py-2.5 px-4 rounded-xl bg-blue-950 hover:bg-blue-900 text-amber-300 border border-amber-400/40 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition"
+                  >
+                    <Bot className="w-4 h-4" />
+                    + Boost System AI Suitable Answer Vote
+                  </button>
 
                   <div className="grid grid-cols-2 gap-2">
                     {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => (
@@ -1739,22 +1949,32 @@ export default function MillionaireStudioPage() {
                 </div>
               </div>
             ) : (
-              /* BAR GRAPH OF AUDIENCE VOTES (Displayed for 20 seconds) */
+              /* BAR GRAPH OF AUDIENCE + SYSTEM VOTES (Displayed for 20 seconds) */
               <div className="space-y-5">
-                <div className="grid grid-cols-4 gap-4 items-end h-56 pt-6 px-4 bg-slate-950/90 rounded-2xl border border-slate-800">
+                <div className="grid grid-cols-4 gap-4 items-end h-60 pt-6 px-4 bg-slate-950/90 rounded-2xl border border-slate-800">
                   {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => {
                     const count = audienceVotes[k] || 0;
                     const pct =
                       totalAudienceVotes > 0 ? Math.round((count / totalAudienceVotes) * 100) : 0;
+                    const isSystemPick = systemRecommendedOpt === k;
                     return (
                       <div key={k} className="flex flex-col items-center justify-end h-full">
+                        {isSystemPick && (
+                          <span className="mb-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400 text-emerald-300 text-[10px] font-black uppercase flex items-center gap-1">
+                            <Bot className="w-3 h-3" />
+                            System Pick
+                          </span>
+                        )}
                         <span className="text-xs sm:text-sm font-black text-amber-300 mb-1">
                           {pct}% ({count})
                         </span>
                         <div className="w-full max-w-[64px] bg-slate-900 rounded-t-xl overflow-hidden flex items-end h-36 border border-slate-800">
                           <div
                             style={{ height: `${Math.max(pct, 6)}%` }}
-                            className="w-full bg-gradient-to-t from-amber-600 via-amber-400 to-yellow-300 rounded-t-lg transition-all duration-500"
+                            className={`w-full rounded-t-lg transition-all duration-500 ${isSystemPick
+                                ? 'bg-gradient-to-t from-emerald-600 via-emerald-400 to-teal-300'
+                                : 'bg-gradient-to-t from-amber-600 via-amber-400 to-yellow-300'
+                              }`}
                           />
                         </div>
                         <span className="mt-2 font-black text-base text-white">Option {k}</span>
@@ -1766,9 +1986,15 @@ export default function MillionaireStudioPage() {
                   })}
                 </div>
 
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-slate-400">
-                    Total Audience Votes: <strong className="text-white">{totalAudienceVotes}</strong>
+                    Total Votes (Audience + System AI):{' '}
+                    <strong className="text-white">{totalAudienceVotes}</strong>
+                    {systemRecommendedOpt && (
+                      <span className="ml-2 text-emerald-400 font-bold">
+                        • System AI recommends Option {systemRecommendedOpt}
+                      </span>
+                    )}
                   </p>
                   <button
                     type="button"

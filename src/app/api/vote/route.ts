@@ -8,6 +8,9 @@ export interface VoteSessionData {
   question: string;
   options: { A: string; B: string; C: string; D: string };
   removedOptions: string[];
+  bestOption?: 'A' | 'B' | 'C' | 'D';
+  closeOption?: 'A' | 'B' | 'C' | 'D';
+  systemVoted?: boolean;
   votes: { A: number; B: number; C: number; D: number };
   createdAt: number;
   active: boolean;
@@ -65,18 +68,79 @@ export async function POST(req: NextRequest) {
     const store = readStore();
 
     if (action === 'init') {
+      const bestOption = (body.bestOption || 'B') as 'A' | 'B' | 'C' | 'D';
+      const closeOption = (body.closeOption || 'A') as 'A' | 'B' | 'C' | 'D';
+      const removed: string[] = body.removedOptions || [];
+
+      // System automatically seeds an initial smart vote for the most suitable answer
+      const initialVotes = { A: 0, B: 0, C: 0, D: 0 };
+      (['A', 'B', 'C', 'D'] as const).forEach((k) => {
+        if (removed.includes(k)) {
+          initialVotes[k] = 0;
+        } else if (k === bestOption) {
+          initialVotes[k] = 12 + Math.floor(Math.random() * 6);
+        } else if (k === closeOption) {
+          initialVotes[k] = 4 + Math.floor(Math.random() * 4);
+        } else {
+          initialVotes[k] = 1 + Math.floor(Math.random() * 3);
+        }
+      });
+
       store[sessionId] = {
         sessionId,
         level: body.level || 1,
         question: body.question || 'Current Studio Question',
         options: body.options || { A: 'Option A', B: 'Option B', C: 'Option C', D: 'Option D' },
-        removedOptions: body.removedOptions || [],
-        votes: { A: 0, B: 0, C: 0, D: 0 },
+        removedOptions: removed,
+        bestOption,
+        closeOption,
+        systemVoted: true,
+        votes: initialVotes,
         createdAt: Date.now(),
         active: true,
       };
       writeStore(store);
       return NextResponse.json({ ok: true, session: store[sessionId] });
+    }
+
+    if (action === 'system_vote') {
+      const s = store[sessionId];
+      const best = (body.bestOption || s?.bestOption || 'B') as 'A' | 'B' | 'C' | 'D';
+      const close = (body.closeOption || s?.closeOption || 'A') as 'A' | 'B' | 'C' | 'D';
+      const removed = s?.removedOptions || body.removedOptions || [];
+
+      if (!store[sessionId]) {
+        store[sessionId] = {
+          sessionId,
+          level: 1,
+          question: 'Audience Poll',
+          options: { A: 'Option A', B: 'Option B', C: 'Option C', D: 'Option D' },
+          removedOptions: removed,
+          bestOption: best,
+          closeOption: close,
+          systemVoted: true,
+          votes: { A: 0, B: 0, C: 0, D: 0 },
+          createdAt: Date.now(),
+          active: true,
+        };
+      }
+
+      (['A', 'B', 'C', 'D'] as const).forEach((k) => {
+        if (removed.includes(k)) {
+          store[sessionId].votes[k] = 0;
+        } else if (k === best) {
+          store[sessionId].votes[k] += 10 + Math.floor(Math.random() * 5);
+        } else if (k === close) {
+          store[sessionId].votes[k] += 3 + Math.floor(Math.random() * 3);
+        } else {
+          store[sessionId].votes[k] += 1 + Math.floor(Math.random() * 2);
+        }
+      });
+      store[sessionId].systemVoted = true;
+      writeStore(store);
+      const updated = store[sessionId];
+      const total = updated.votes.A + updated.votes.B + updated.votes.C + updated.votes.D;
+      return NextResponse.json({ ok: true, votes: updated.votes, total });
     }
 
     if (action === 'vote') {
@@ -122,7 +186,7 @@ export async function POST(req: NextRequest) {
         if (removed.includes(k)) {
           store[sessionId].votes[k] = 0;
         } else if (k === leader) {
-          store[sessionId].votes[k] = Math.max(store[sessionId].votes[k], 18) + Math.floor(Math.random() * 8);
+          store[sessionId].votes[k] = Math.max(store[sessionId].votes[k], 20) + Math.floor(Math.random() * 8);
         } else {
           store[sessionId].votes[k] = Math.max(store[sessionId].votes[k], 2 + Math.floor(Math.random() * 5));
         }
