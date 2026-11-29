@@ -873,15 +873,42 @@ export function randomizeQuestionOptions(q: Question): Question {
   };
 }
 
+const RECENT_Q_IDS_KEY = 'wwtbam_ng_recent_q_ids_v1';
+
+function getRecentQuestionIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(RECENT_Q_IDS_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordUsedQuestionIds(ids: string[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    const prev = getRecentQuestionIds();
+    // Keep last 40 asked question IDs so consecutive games always pick fresh questions first
+    const combined = [...ids, ...prev.filter((id) => !ids.includes(id))].slice(0, 40);
+    localStorage.setItem(RECENT_Q_IDS_KEY, JSON.stringify(combined));
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Selects 10 progressive questions (1 per level from Level 1 to Level 10)
- * filtered by enabled categories, and randomizes option positions A/B/C/D.
+ * at random every time a game starts, prioritizing unseen questions and shuffling options A/B/C/D.
  */
 export function buildGameSessionQuestions(
   pool: Question[],
   enabledCategories: Category[]
 ): Question[] {
+  const recentIds = getRecentQuestionIds();
   const sessionQuestions: Question[] = [];
+  const newlyChosenIds: string[] = [];
+
   for (let lvl = 1; lvl <= 10; lvl++) {
     let candidates = pool.filter(
       (q) => q.level === lvl && enabledCategories.includes(q.category)
@@ -892,9 +919,24 @@ export function buildGameSessionQuestions(
     if (candidates.length === 0) {
       candidates = DEFAULT_QUESTION_BANK.filter((q) => q.level === lvl);
     }
-    const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+
+    // Prefer candidates that were not used in recent games
+    const unseenCandidates = candidates.filter((q) => !recentIds.includes(q.id));
+    const finalPool = unseenCandidates.length > 0 ? unseenCandidates : candidates;
+
+    // Shuffle finalPool with Fisher-Yates before picking
+    const shuffled = [...finalPool];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+
+    const chosen = shuffled[Math.floor(Math.random() * shuffled.length)];
+    newlyChosenIds.push(chosen.id);
     sessionQuestions.push(randomizeQuestionOptions(chosen));
   }
+
+  recordUsedQuestionIds(newlyChosenIds);
   return sessionQuestions;
 }
 

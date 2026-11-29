@@ -197,6 +197,7 @@ export default function AdminPage() {
         body: JSON.stringify({
           apiKey: config.geminiApiKey,
           categories: config.enabledCategories,
+          excludeQuestions: questions.map((q) => q.question),
         }),
       });
       const data = await res.json();

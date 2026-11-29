@@ -274,7 +274,13 @@ export default function MillionaireStudioPage() {
   // ==================== GAME ACTIONS ====================
 
   const startGameWithContestant = useCallback(() => {
-    const cleanNum = contestantNumber.trim() || spinPreviewNumber !== '000' ? spinPreviewNumber : '007';
+    const latestCfg = loadConfig();
+    const latestBank = loadQuestionBank();
+    const freshQuestions = buildGameSessionQuestions(latestBank, latestCfg.enabledCategories);
+    setConfig(latestCfg);
+    setSessionQuestions(freshQuestions);
+
+    const cleanNum = contestantNumber.trim() || (spinPreviewNumber !== '000' ? spinPreviewNumber : '007');
     const cleanName = contestantName.trim() || `Contestant #${cleanNum}`;
     setContestantNumber(cleanNum);
     setContestantName(cleanName);
@@ -291,7 +297,7 @@ export default function MillionaireStudioPage() {
     setPendingAction(null);
     setStage('PLAYING');
     soundFX.playQuestionReveal(1);
-    setLastVoiceAction(`Welcome ${cleanName} (#${cleanNum})! Question 1 is live.`);
+    setLastVoiceAction(`Welcome ${cleanName} (#${cleanNum})! Fresh random Question 1 is live.`);
   }, [contestantNumber, spinPreviewNumber, contestantName]);
 
   const handleLockOption = useCallback((opt: OptionKey) => {
